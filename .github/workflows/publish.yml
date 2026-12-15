@@ -32,4 +32,9 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match package.json version $expected"
             exit 1
           fi
+      # OIDC trusted publishing is used automatically when configured.
+      # For the one-time first publish before a trusted publisher exists,
+      # add a granular token as the repository secret NPM_TOKEN (optional).
       - run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
