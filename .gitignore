@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.npm-cache/
+coverage/
+*.log
+.DS_Store
+.alipan-rt-home/
+.env
+test/2.txt

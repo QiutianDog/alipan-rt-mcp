@@ -1,0 +1,69 @@
+{
+  "name": "alipan-rt-mcp",
+  "version": "0.1.0",
+  "description": "阿里云盘 Refresh Token MCP 服务器（stdio）：列目录、搜索、上传、分片、下载、移动、回收站。",
+  "keywords": [
+    "alipan",
+    "aliyundrive",
+    "aliyun-drive",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "typescript"
+  ],
+  "license": "MIT",
+  "author": "QiutianDog",
+  "homepage": "https://github.com/QiutianDog/alipan-rt-mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/QiutianDog/alipan-rt-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/QiutianDog/alipan-rt-mcp/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "alipan-rt-mcp": "dist/bin.js",
+    "alipan-rt": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "clean": "rm -rf dist",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "tsx src/bin.ts",
+    "start": "node dist/bin.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepack": "npm run clean && npm run build",
+    "prepublishOnly": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

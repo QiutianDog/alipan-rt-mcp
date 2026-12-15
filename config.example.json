@@ -1,0 +1,12 @@
+{
+  "account": "default",
+  "drive": "resource",
+  "allowed_source_roots": ["/Users/you/Downloads"],
+  "download_root": "/Users/you/Downloads/Alipan",
+  "allowed_remote_roots": ["/"],
+  "dry_run": true,
+  "chunk_size": 16777216,
+  "part_concurrency": 1,
+  "verify": "standard",
+  "auto_create_dirs": true
+}
