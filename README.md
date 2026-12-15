@@ -133,11 +133,6 @@ export ALIPAN_RT_FILE="$HOME/.alipan-rt-mcp/rt"
 
 **上传提示 `CONFLICT`**：云端已有同名文件，服务不会覆盖。换个 `remote_path` 再试。
 
-**为什么 Magpie 的 GitHub MCP 有“个人访问令牌”输入框，这个没有？**
-那个输入框是 Magpie 为内置的 GitHub 远程连接器专门做的。通用的「新的 MCP 服务器」只有环境变量表单，
-所以本服务用“**必填环境变量 + 未设置就拒绝启动**”来强制 Refresh Token（见上）。填在环境变量
-`ALIPAN_RT_FILE` 里即可。
-
 **如何切换账号**：换一份新的 `ALIPAN_RT_FILE` 文件，或改 `ALIPAN_RT_HOME` 的内容。旧授权请到
 阿里云盘 App → 隐私设置 → 授权管理 中解除。
 
