@@ -116,7 +116,7 @@ export class AlipanApi {
     this.tokenManager = opts.tokenManager;
     this.timeoutMs = opts.timeoutMs ?? 30_000;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
-    this.userAgent = opts.userAgent ?? 'alipan-rt-mcp/0.1.0';
+    this.userAgent = opts.userAgent ?? 'alipan-rt-mcp/0.1.1';
   }
 
   private url(path: string): string {

@@ -92,8 +92,23 @@ export ALIPAN_RT_FILE="$HOME/.alipan-rt-mcp/rt"
 | `alipan_job_retry` | 重试失败的任务 | `job_id` |
 | `alipan_job_list` | 列出最近的任务 | `limit?` |
 
-上传、下载是异步任务：`alipan_upload` 返回 `job_id`，之后用 `alipan_job_status` 查看，直到状态为
-`VERIFIED` 才算成功。`dry_run: true` 只预览，不产生上传。上传默认**拒绝覆盖**同名文件。
+上传、下载是异步任务：`alipan_upload` / `alipan_download` 返回 `job_id`，之后用
+`alipan_job_status` 查看状态、进度与校验结果。`dry_run: true` 只预览，不产生上传。
+上传默认**拒绝覆盖**同名文件；下载的完成状态见下文。
+
+### 下载超时、重试与校验
+
+- `ALIPAN_RT_TIMEOUT_MS` 控制 API 请求超时。下载流使用独立的超时设置，持续传输的大文件不会因为超过 API 超时时长而被整体截止。
+- `ALIPAN_RT_DOWNLOAD_IDLE_TIMEOUT_MS` 默认 `60000` 毫秒：等待下载响应或后续数据时，连续没有传输进展达到该时长会超时；收到新数据会重置空闲计时。
+- `ALIPAN_RT_DOWNLOAD_TOTAL_TIMEOUT_MS` 默认 `0`，表示不限制单次下载传输的总时长。设为正整数可启用总时限，即使仍在收到数据，到时也会终止该次传输。
+- 下载先写入任务专属 `.part` 临时文件，进度会在传输中限频保存，可用 `alipan_job_status` 查看。重试会核对远端身份信息与已有临时文件，以 `Range` 请求续传；只有响应范围符合预期才追加。不支持 `Range` 时安全地从头下载，远端身份变化时停止，避免拼接不同版本。
+- 下载大小与可用的远端同算法摘要（SHA-1 / SHA-256）匹配后，状态为 `VERIFIED`；没有可比摘要时，只确认大小并标为 `SIZE_ONLY`。摘要不匹配或大小异常会进入 `NEEDS_REVIEW`，保留临时文件供检查，不发布为最终文件。
+- 校验通过后才将临时文件发布到目标路径；`SIZE_ONLY` 文件也会发布，但不代表内容摘要已核实。发布拒绝覆盖已有目标文件，包括传输期间才出现的同名文件。
+
+两项下载超时按环境变量、`config.json`、默认值的顺序读取，对应 JSON 字段为
+`download_idle_timeout_ms` 与 `download_total_timeout_ms`。空闲超时范围为 `1`～`2147483647` 毫秒，
+总超时范围为 `0`～`2147483647` 毫秒，均须为整数；最大值对应 Node.js 定时器上限，避免溢出后立即超时。
+总超时的 `0` 可覆盖 JSON 中的正数。非法值会报 `INVALID_ARGUMENT`，不会静默关闭超时或退回默认值。
 
 ## 配置（环境变量）
 
@@ -109,8 +124,10 @@ export ALIPAN_RT_FILE="$HOME/.alipan-rt-mcp/rt"
 | `ALIPAN_RT_CHUNK_SIZE` | `16777216` | 分片大小（字节），16 MiB 起步 |
 | `ALIPAN_RT_PART_CONCURRENCY` | `1` | 分片并发；请保持 1（服务端要求按顺序上传） |
 | `ALIPAN_RT_DRY_RUN` | `true` | 未指定 `dry_run` 时上传的默认值 |
-| `ALIPAN_RT_VERIFY` | `standard` | `standard` 或 `strong`（无摘要时下载复核 SHA-256） |
+| `ALIPAN_RT_VERIFY` | `standard` | `standard` 或 `strong`（上传后远端缺少摘要时，`strong` 回下载并与本地原始 SHA-256 对比；下载无可比远端摘要仍为 `SIZE_ONLY`） |
 | `ALIPAN_RT_TIMEOUT_MS` | `30000` | API 请求超时（毫秒） |
+| `ALIPAN_RT_DOWNLOAD_IDLE_TIMEOUT_MS` | `60000` | 下载空闲超时（毫秒，整数 `1`～`2147483647`）；收到新数据后重新计时 |
+| `ALIPAN_RT_DOWNLOAD_TOTAL_TIMEOUT_MS` | `0` | 单次下载传输总时限（毫秒，整数 `0`～`2147483647`）；`0` 禁用 |
 | `ALIPAN_RT_TOKEN_URL` | `https://api.alistgo.com/alist/ali_open/token` | RT 换 Access Token 的地址 |
 | `ALIPAN_CLIENT_ID` / `ALIPAN_CLIENT_SECRET` | 空 | 使用自己的阿里云盘开放平台应用时填写 |
 | `ALIPAN_RT_LOG_LEVEL` | `info` | 日志级别 |

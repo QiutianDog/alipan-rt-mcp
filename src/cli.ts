@@ -82,7 +82,7 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const cmd = argv[0] ?? '--help';
   if (cmd === '--version' || cmd === '-v') {
-    process.stdout.write('alipan-rt-mcp 0.1.0\n');
+    process.stdout.write('alipan-rt-mcp 0.1.1\n');
     return;
   }
   if (cmd === '--help' || cmd === '-h' || cmd === 'help') {

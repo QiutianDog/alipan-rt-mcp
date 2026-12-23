@@ -1,6 +1,6 @@
 {
   "name": "alipan-rt-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "阿里云盘 Refresh Token MCP 服务器（stdio）：列目录、搜索、上传、分片、下载、移动、回收站。",
   "keywords": [
     "alipan",

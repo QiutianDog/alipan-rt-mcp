@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { AppError, asAppError } from './errors.js';
 import type { AppConfig } from './config.js';
 import type { AlipanApi, PartInfo } from './alipan-api.js';
@@ -24,6 +27,23 @@ export function isTerminalState(state: string): boolean {
 
 function jitter(ms: number): number {
   return Math.max(0, Math.round(ms + (Math.random() - 0.5) * ms * 0.3));
+}
+
+function jobDetails(job: JobRecord): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(job.details ?? '{}');
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch { /* Old or incomplete job metadata cannot establish a resume identity. */ }
+  return {};
+}
+
+async function localStat(filePath: string): Promise<fs.Stats | null> {
+  try {
+    return await fs.promises.lstat(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
 }
 
 async function retryTransient<T>(fn: () => Promise<T>, attempts = 4): Promise<T> {
@@ -165,13 +185,14 @@ export class JobRunner {
     const ae = asAppError(err);
     let state: JobRecord['state'] = 'FAILED';
     if (ae.code === 'AUTH_REQUIRED') state = 'AUTH_REQUIRED';
-    else if (ae.code === 'RATE_LIMITED' || ae.code === 'NETWORK' || ae.code === 'TIMEOUT') state = 'RETRY_WAIT';
+    else if (ae.retryable || ae.code === 'RATE_LIMITED' || ae.code === 'NETWORK' || ae.code === 'TIMEOUT') state = 'RETRY_WAIT';
     else if (ae.code === 'CONFLICT') state = 'CONFLICT';
     else if (ae.code === 'NEEDS_REVIEW') state = 'NEEDS_REVIEW';
+    const current = this.opts.store.getJob(job.id) ?? job;
     this.opts.store.updateJob(job.id, {
       state,
       message: ae.message,
-      details: JSON.stringify({ code: ae.code, retryable: ae.retryable }),
+      details: JSON.stringify({ ...jobDetails(current), ...ae.details, code: ae.code, retryable: ae.retryable }),
     });
     logger.warn('job failed', { job_id: job.id, code: String(ae.code), state });
   }
@@ -368,21 +389,57 @@ export class JobRunner {
     throw new AppError('NEEDS_REVIEW', `校验失败：大小不一致（期望 ${size}，实际 ${String(found.size)}）`);
   }
 
-  private async downloadHashMatches(url: string, expectedSha256: string): Promise<boolean> {
-    const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(120_000) });
-    if (!res.ok) throw new AppError('API_ERROR', `强校验下载失败（HTTP ${res.status}）`, { retryable: res.status >= 500 });
-    const h = createHash('sha256');
-    if (res.body) {
-      const reader = res.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        h.update(value);
-      }
-    } else {
-      h.update(Buffer.from(await res.arrayBuffer()));
+  private async withDownloadResponse<T>(
+    url: string,
+    headers: Record<string, string>,
+    consume: (response: Response, signal: AbortSignal, touch: () => void) => Promise<T>,
+  ): Promise<T> {
+    const controller = new AbortController();
+    const idleMs = this.opts.config.downloadIdleTimeoutMs ?? 60_000;
+    const totalMs = this.opts.config.downloadTotalTimeoutMs ?? 0;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let totalTimer: ReturnType<typeof setTimeout> | undefined;
+    let response: Response | undefined;
+    const touch = (): void => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => controller.abort(new AppError('TIMEOUT', '下载连续无数据，等待重试', { retryable: true })), idleMs);
+      idleTimer.unref();
+    };
+    touch();
+    if (totalMs > 0) {
+      totalTimer = setTimeout(() => controller.abort(new AppError('TIMEOUT', '下载达到配置的总传输时限', { retryable: true })), totalMs);
+      totalTimer.unref();
     }
-    return h.digest('hex') === expectedSha256;
+    try {
+      // Signed URLs use only transfer headers, never API credentials.
+      response = await fetch(url, { redirect: 'follow', headers: { 'accept-encoding': 'identity', ...headers }, signal: controller.signal });
+      touch();
+      return await consume(response, controller.signal, touch);
+    } catch (err) {
+      if (controller.signal.aborted) throw controller.signal.reason;
+      if (err instanceof TypeError || ['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET'].includes(String((err as NodeJS.ErrnoException)?.code))) {
+        throw new AppError('NETWORK', '下载连接中断，等待重试', { retryable: true });
+      }
+      throw err;
+    } finally {
+      clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
+      if (response?.body && !response.body.locked) await response.body.cancel().catch(() => {});
+    }
+  }
+
+  private async downloadHashMatches(url: string, expectedSha256: string): Promise<boolean> {
+    return this.withDownloadResponse(url, {}, async (res, signal, touch) => {
+      if (res.status !== 200) throw new AppError('API_ERROR', `强校验下载失败（HTTP ${res.status}）`, { retryable: res.status >= 500 || res.status === 429 });
+      const h = createHash('sha256');
+      if (res.body) {
+        for await (const chunk of Readable.fromWeb(res.body as NodeReadableStream<Uint8Array>, { signal })) {
+          touch();
+          h.update(chunk as Buffer);
+        }
+      }
+      return h.digest('hex') === expectedSha256;
+    });
   }
 
   private async runDownload(job: JobRecord): Promise<void> {
@@ -393,50 +450,123 @@ export class JobRunner {
     if (remote.isRoot || remote.item?.type !== 'file') throw new AppError('INVALID_ARGUMENT', '只能下载文件，不能下载目录');
     if (!remote.item?.file_id) throw new AppError('NOT_FOUND', '远端文件缺少 file_id');
     const driveId = await this.opts.drive.getDriveId();
-    const size = Number(remote.item.size ?? 0);
-    const urlResp = await this.opts.api.getDownloadUrl({ drive_id: driveId, file_id: remote.item.file_id, expire_sec: 14400 });
-    if (!urlResp.url) throw new AppError('API_ERROR', 'getDownloadUrl 未返回 url');
-
+    const size = remote.item.size;
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) throw new AppError('NEEDS_REVIEW', '远端文件大小缺失或无效');
     const finalPath = job.local_path;
     const tmpPath = `${finalPath}.part-${job.id}`;
     await fs.promises.mkdir(path.dirname(finalPath), { recursive: true });
-    const res = await fetch(urlResp.url, { redirect: 'follow', signal: AbortSignal.timeout(Math.max(this.opts.config.requestTimeoutMs, 120_000)) });
-    if (res.status !== 200) throw new AppError('API_ERROR', `下载 GET 失败（HTTP ${res.status}）`, { retryable: res.status >= 500 });
-    if (!res.body) throw new AppError('API_ERROR', '下载响应没有 body');
-    const fh = fs.createWriteStream(tmpPath, { flags: 'w' });
-    let written = 0;
-    const reader = res.body.getReader();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = Buffer.from(value);
-        written += chunk.length;
-        if (!fh.write(chunk)) await new Promise<void>((resolve) => fh.once('drain', () => resolve()));
+    if (await localStat(finalPath)) throw new AppError('CONFLICT', '本地目标已存在，拒绝覆盖');
+    const partial = await localStat(tmpPath);
+    if (partial?.isSymbolicLink()) throw new AppError('FORBIDDEN_PATH', '下载临时文件不能是符号链接');
+    const snapshot: Record<string, unknown> = {
+      file_id: remote.item.file_id, drive_id: driveId, size,
+      content_hash_name: remote.item.content_hash_name?.toLowerCase() ?? null,
+      content_hash: remote.item.content_hash?.toLowerCase() ?? null,
+      updated_at: remote.item.updated_at ?? null,
+    };
+    const saved = jobDetails(job).download_snapshot;
+    let offset = 0;
+    if (partial?.isFile() && saved && typeof saved === 'object') {
+      const previous = saved as Record<string, unknown>;
+      const matches = Object.keys(snapshot).every((key) => {
+        const before = String(previous[key] ?? '');
+        const after = String(snapshot[key] ?? '');
+        return key.startsWith('content_hash') ? before.toLowerCase() === after : before === after;
+      });
+      if (!matches) throw new AppError('NEEDS_REVIEW', '远端文件身份已变化，保留临时文件并停止续传');
+      if (partial.size > size) throw new AppError('NEEDS_REVIEW', '临时文件大于远端文件，停止续传');
+      offset = partial.size;
+    } else if (partial?.isFile()) {
+      // Discard untrusted legacy bytes BEFORE binding this path to a new snapshot.
+      // A failed URL request must not make a later retry trust the old contents.
+      await fs.promises.truncate(tmpPath, 0);
+    }
+    const details = { download_snapshot: snapshot, local_path: finalPath, size };
+    store.updateJob(job.id, { size, file_id: remote.item.file_id, drive_id: driveId, bytes_done: offset, verify: null, details: JSON.stringify(details) });
+
+    if (!partial?.isFile() || offset < size || !saved) {
+      const urlResp = await this.opts.api.getDownloadUrl({ drive_id: driveId, file_id: remote.item.file_id, expire_sec: 14400 });
+      if (!urlResp.url) throw new AppError('API_ERROR', 'getDownloadUrl 未返回 url');
+      await this.withDownloadResponse(urlResp.url, offset > 0 ? { Range: `bytes=${offset}-` } : {}, async (res, signal, touch) => {
+        let responseEnd = size;
+        if (res.status === 206) {
+          const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get('content-range') ?? '');
+          const [start = NaN, end = NaN, total = NaN] = match ? match.slice(1).map(Number) : [];
+          if (![start, end, total].every(Number.isSafeInteger) || start !== offset || total !== size || end < start || end >= total) {
+            throw new AppError('NEEDS_REVIEW', 'Content-Range 与下载快照不匹配，停止续传');
+          }
+          responseEnd = end + 1;
+        } else if (res.status === 200) {
+          // A server ignoring Range sent the whole file: safely restart, never append.
+          offset = 0;
+          store.updateJob(job.id, { bytes_done: 0 });
+        } else if (res.status === 416) {
+          throw new AppError('NEEDS_REVIEW', '远端拒绝临时文件对应的范围，停止续传');
+        } else {
+          throw new AppError('API_ERROR', `下载 GET 失败（HTTP ${res.status}）`, { retryable: res.status >= 500 || res.status === 429 });
+        }
+        if (!res.body) throw new AppError('API_ERROR', '下载响应没有 body');
+        let written = offset;
+        let lastProgress = 0;
+        const counter = new Transform({
+          transform(chunk: Buffer, _encoding, callback) {
+            written += chunk.length;
+            if (written > responseEnd) return callback(new AppError('NEEDS_REVIEW', '下载数据超过远端声明的范围'));
+            touch();
+            if (Date.now() - lastProgress >= 1000) {
+              store.updateJob(job.id, { bytes_done: written });
+              lastProgress = Date.now();
+            }
+            callback(null, chunk);
+          },
+        });
+        try {
+          await pipeline(
+            Readable.fromWeb(res.body as NodeReadableStream<Uint8Array>, { signal }),
+            counter,
+            fs.createWriteStream(tmpPath, { flags: offset > 0 ? 'a' : 'w' }),
+            { signal },
+          );
+        } finally {
+          const actual = await localStat(tmpPath);
+          store.updateJob(job.id, { bytes_done: actual?.isFile() ? actual.size : 0 });
+        }
+        if (written !== responseEnd || written !== size) throw new AppError('NETWORK', '下载内容尚未完整，保留进度等待续传', { retryable: true });
+      });
+    }
+
+    store.updateJob(job.id, { state: 'VERIFYING' });
+    const actualSize = (await fs.promises.stat(tmpPath)).size;
+    if (actualSize !== size) throw new AppError('NEEDS_REVIEW', `下载大小不一致：期望 ${size} 实际 ${actualSize}`);
+    const hn = snapshot.content_hash_name as string | null;
+    let actualHash: string | null = null;
+    const canVerify = Boolean(snapshot.content_hash && (hn === 'sha256' || hn === 'sha1'));
+    if (canVerify) {
+      actualHash = await hashFile(tmpPath, hn as 'sha256' | 'sha1');
+      if (actualHash.toLowerCase() !== snapshot.content_hash) {
+        throw new AppError('NEEDS_REVIEW', '下载内容摘要不匹配，未发布最终文件', {
+          details: { content_hash_name: hn, expected_hash: snapshot.content_hash, actual_hash: actualHash },
+        });
       }
-    } finally {
-      await new Promise<void>((resolve) => fh.end(() => resolve()));
-    }
-    if (written !== size) throw new AppError('NEEDS_REVIEW', `下载大小不一致：期望 ${size} 实际 ${written}`);
-
-    let hashOk = true;
-    const hn = (remote.item.content_hash_name ?? '').toLowerCase();
-    if (remote.item.content_hash && (hn === 'sha256' || hn === 'sha1')) {
-      hashOk = (await hashFile(tmpPath, hn as 'sha256' | 'sha1')).toLowerCase() === String(remote.item.content_hash).toLowerCase();
     }
 
     try {
-      fs.copyFileSync(tmpPath, finalPath, fs.constants.COPYFILE_EXCL);
+      // Same-directory hard-link publication is atomic and never overwrites a target.
+      await fs.promises.link(tmpPath, finalPath);
     } catch (err) {
-      throw new AppError('CONFLICT', `本地目标已存在，拒绝覆盖：${String((err as NodeJS.ErrnoException).code)}`);
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new AppError('CONFLICT', '本地目标已存在，拒绝覆盖');
+      throw err;
     }
-    fs.unlinkSync(tmpPath);
+    await fs.promises.unlink(tmpPath).catch((err: NodeJS.ErrnoException) => {
+      logger.warn('download temporary link cleanup failed', { job_id: job.id, code: err.code ?? 'UNKNOWN' });
+    });
     store.updateJob(job.id, {
-      state: hashOk ? 'VERIFIED' : 'SIZE_ONLY',
+      state: canVerify ? 'VERIFIED' : 'SIZE_ONLY',
       size,
-      bytes_done: written,
-      details: JSON.stringify({ local_path: finalPath, size: written }),
-      message: null,
+      bytes_done: size,
+      verify: canVerify ? 'content_hash' : 'size_only',
+      details: JSON.stringify({ ...details, verify: canVerify ? 'content_hash' : 'size_only', content_hash_name: hn, actual_hash: actualHash }),
+      message: canVerify ? null : '只有大小可核对（无可比较的远端摘要）',
     });
   }
 }

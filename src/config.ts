@@ -15,6 +15,8 @@ export interface AppConfig {
   dryRunDefault: boolean;
   verifyMode: 'standard' | 'strong';
   requestTimeoutMs: number;
+  downloadIdleTimeoutMs: number;
+  downloadTotalTimeoutMs: number;
   apiBaseUrl: string;
   tokenUrl: string;
   clientId: string;
@@ -61,6 +63,15 @@ function bool(v: unknown, fallback: boolean): boolean {
 function num(v: unknown, fallback: number): number {
   const n = typeof v === 'number' ? v : Number(v);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function downloadTimeout(v: unknown, fallback: number, name: string, minimum: number): number {
+  if (v === undefined) return fallback;
+  const n = typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN;
+  if (!Number.isInteger(n) || n < minimum || n > 2147483647) {
+    throw new AppError('INVALID_ARGUMENT', `${name} 必须是 ${minimum} 到 2147483647 之间的整数（毫秒）`);
+  }
+  return n;
 }
 
 function normalizeRoots(roots: string[]): string[] {
@@ -125,6 +136,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dryRunDefault: bool(env.ALIPAN_RT_DRY_RUN, bool(file.dry_run, true)),
     verifyMode: (env.ALIPAN_RT_VERIFY ?? file.verify ?? 'standard') === 'strong' ? 'strong' : 'standard',
     requestTimeoutMs: num(env.ALIPAN_RT_TIMEOUT_MS, 30_000),
+    downloadIdleTimeoutMs: downloadTimeout(env.ALIPAN_RT_DOWNLOAD_IDLE_TIMEOUT_MS ?? file.download_idle_timeout_ms, 60_000, 'download_idle_timeout_ms', 1),
+    downloadTotalTimeoutMs: downloadTimeout(env.ALIPAN_RT_DOWNLOAD_TOTAL_TIMEOUT_MS ?? file.download_total_timeout_ms, 0, 'download_total_timeout_ms', 0),
     apiBaseUrl: str(env.ALIPAN_API_BASE_URL, str(file.api_base_url, DEFAULT_API_BASE_URL)).replace(/\/+$/, ''),
     tokenUrl: str(env.ALIPAN_RT_TOKEN_URL, str(file.token_url, DEFAULT_TOKEN_URL)),
     clientId: str(env.ALIPAN_CLIENT_ID, str(file.client_id, '')),

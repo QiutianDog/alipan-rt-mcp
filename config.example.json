@@ -8,5 +8,7 @@
   "chunk_size": 16777216,
   "part_concurrency": 1,
   "verify": "standard",
+  "download_idle_timeout_ms": 60000,
+  "download_total_timeout_ms": 0,
   "auto_create_dirs": true
 }
